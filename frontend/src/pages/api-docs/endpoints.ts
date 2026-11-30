@@ -457,6 +457,7 @@ export const sections: readonly Section[] = [
   {
     id: 'abuse',
     title: 'Usage and IP Bans',
+    description: 'Read account usage and manage source IP bans through the panel.',
     endpoints: [
       {
         method: 'GET',

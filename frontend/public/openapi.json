@@ -6385,7 +6385,7 @@
     },
     {
       "name": "Usage and IP Bans",
-      "description": ""
+      "description": "Read account usage and manage source IP bans through the panel."
     },
     {
       "name": "Server",
