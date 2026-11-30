@@ -539,17 +539,17 @@ func GetAbuseSummary(hours int) (*AbuseSummary, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var item AbuseAccount
 		if err := rows.Scan(&item.Email, &item.Connections, &item.Blocked, &item.UniqueTargets, &item.SourceIPs, &item.LastSeen); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		result.Connections += item.Connections
 		result.Blocked += item.Blocked
 		result.Accounts = append(result.Accounts, item)
 	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	if panelDB := database.GetDB(); panelDB != nil {
@@ -580,6 +580,7 @@ func GetAbuseSummary(hours int) (*AbuseSummary, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer usageRows.Close()
 	byEmail := make(map[string]int)
 	for index, account := range result.Accounts {
 		byEmail[account.Email] = index
@@ -588,7 +589,6 @@ func GetAbuseSummary(hours int) (*AbuseSummary, error) {
 		var email string
 		var up, down int64
 		if err := usageRows.Scan(&email, &up, &down); err != nil {
-			usageRows.Close()
 			return nil, err
 		}
 		index, ok := byEmail[email]
@@ -600,7 +600,7 @@ func GetAbuseSummary(hours int) (*AbuseSummary, error) {
 		result.Accounts[index].WindowUp = up
 		result.Accounts[index].WindowDown = down
 	}
-	if err := errors.Join(usageRows.Err(), usageRows.Close()); err != nil {
+	if err := usageRows.Err(); err != nil {
 		return nil, err
 	}
 	trendRows, err := db.QueryContext(ctx, `SELECT (ts/3600)*3600,COUNT(*),SUM(blocked) FROM abuse_events
@@ -608,15 +608,15 @@ func GetAbuseSummary(hours int) (*AbuseSummary, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer trendRows.Close()
 	for trendRows.Next() {
 		var item AbuseTrend
 		if err := trendRows.Scan(&item.Hour, &item.Connections, &item.Blocked); err != nil {
-			trendRows.Close()
 			return nil, err
 		}
 		result.Trend = append(result.Trend, item)
 	}
-	if err := errors.Join(trendRows.Err(), trendRows.Close()); err != nil {
+	if err := trendRows.Err(); err != nil {
 		return nil, err
 	}
 	sourceRows, err := db.QueryContext(ctx, `SELECT source_ip,GROUP_CONCAT(DISTINCT email),COUNT(*),MAX(ts)
@@ -624,17 +624,17 @@ func GetAbuseSummary(hours int) (*AbuseSummary, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer sourceRows.Close()
 	for sourceRows.Next() {
 		var item AbuseSource
 		if err := sourceRows.Scan(&item.IP, &item.Users, &item.Connections, &item.LastSeen); err != nil {
-			sourceRows.Close()
 			return nil, err
 		}
 		_, itemErr := validAbuseIP(item.IP)
 		item.CanBan = itemErr == nil
 		result.Sources = append(result.Sources, item)
 	}
-	if err := errors.Join(sourceRows.Err(), sourceRows.Close()); err != nil {
+	if err := sourceRows.Err(); err != nil {
 		return nil, err
 	}
 	portRows, err := db.QueryContext(ctx, `SELECT network,port,COUNT(*) FROM abuse_events WHERE ts>=?
@@ -642,15 +642,15 @@ func GetAbuseSummary(hours int) (*AbuseSummary, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer portRows.Close()
 	for portRows.Next() {
 		var item AbusePort
 		if err := portRows.Scan(&item.Network, &item.Port, &item.Connections); err != nil {
-			portRows.Close()
 			return nil, err
 		}
 		result.Ports = append(result.Ports, item)
 	}
-	if err := errors.Join(portRows.Err(), portRows.Close()); err != nil {
+	if err := portRows.Err(); err != nil {
 		return nil, err
 	}
 	if users, available, err := (&XrayService{}).GetOnlineUsers(); err == nil && available {
@@ -694,15 +694,15 @@ func GetAbuseAccountDetails(email string, hours int) (*AbuseAccountDetails, erro
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var item AbuseTarget
 		if err := rows.Scan(&item.Address, &item.Network, &item.Port, &item.Connections, &item.Blocked, &item.LastSeen); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		result.Targets = append(result.Targets, item)
 	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	result.AllowedTargets, err = queryAbuseTargetsByStatus(db, email, since, 0)
@@ -718,15 +718,15 @@ func GetAbuseAccountDetails(email string, hours int) (*AbuseAccountDetails, erro
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var item AbusePort
 		if err := rows.Scan(&item.Network, &item.Port, &item.Connections); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		result.Ports = append(result.Ports, item)
 	}
-	return result, errors.Join(rows.Err(), rows.Close())
+	return result, rows.Err()
 }
 
 func queryAbuseTargetsByStatus(db *sql.DB, email string, since int64, blocked int) ([]AbuseTarget, error) {
@@ -738,11 +738,11 @@ func queryAbuseTargetsByStatus(db *sql.DB, email string, since int64, blocked in
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	result := []AbuseTarget{}
 	for rows.Next() {
 		var item AbuseTarget
 		if err := rows.Scan(&item.Address, &item.Network, &item.Port, &item.Connections, &item.LastSeen); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		if blocked == 1 {
@@ -750,7 +750,7 @@ func queryAbuseTargetsByStatus(db *sql.DB, email string, since int64, blocked in
 		}
 		result = append(result, item)
 	}
-	return result, errors.Join(rows.Err(), rows.Close())
+	return result, rows.Err()
 }
 
 func abuseBandwidthWindow(period string) (time.Duration, int64, error) {
