@@ -455,6 +455,88 @@ export const sections: readonly Section[] = [
   },
 
   {
+    id: 'abuse',
+    title: 'Usage and IP Bans',
+    endpoints: [
+      {
+        method: 'GET',
+        path: '/panel/api/abuse/settings',
+        summary: 'Get access log and usage statistics settings',
+        response: '{"logEnabled":true,"enabled":true}',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/abuse/settings',
+        summary: 'Enable or disable usage statistics',
+        params: [{ name: 'enabled', in: 'body (json)', type: 'boolean' }],
+      },
+      {
+        method: 'GET',
+        path: '/panel/api/abuse/summary',
+        summary: 'Summarize access and usage by account',
+        params: [
+          {
+            name: 'hours',
+            in: 'query',
+            type: 'integer',
+            optional: true,
+            defaultValue: 24,
+            enum: [24, 168],
+          },
+        ],
+      },
+      {
+        method: 'GET',
+        path: '/panel/api/abuse/account',
+        summary: 'List destinations and ports for an account',
+        params: [
+          { name: 'email', in: 'query', type: 'string' },
+          {
+            name: 'hours',
+            in: 'query',
+            type: 'integer',
+            optional: true,
+            defaultValue: 24,
+            enum: [24, 168],
+          },
+        ],
+      },
+      {
+        method: 'GET',
+        path: '/panel/api/abuse/bandwidth',
+        summary: 'List bandwidth samples for up to 20 accounts',
+        params: [
+          { name: 'email', in: 'query', type: 'string[]' },
+          {
+            name: 'period',
+            in: 'query',
+            type: 'string',
+            optional: true,
+            defaultValue: '1h',
+            enum: ['5m', '15m', '30m', '1h', '1d', '1w', '1mo'],
+          },
+        ],
+      },
+      {
+        method: 'GET',
+        path: '/panel/api/abuse/bans',
+        summary: 'List IP bans in the 3x-ipl fail2ban jail',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/abuse/ban',
+        summary: 'Ban a source IP',
+        params: [{ name: 'ip', in: 'body (json)', type: 'string' }],
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/abuse/unban',
+        summary: 'Unban a source IP',
+        params: [{ name: 'ip', in: 'body (json)', type: 'string' }],
+      },
+    ],
+  },
+  {
     id: 'server',
     title: 'Server',
     description:

@@ -3,6 +3,7 @@ package service
 import (
 	"bufio"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -19,11 +20,11 @@ import (
 	"sync"
 	"time"
 
+	_ "github.com/mattn/go-sqlite3"
+
 	"github.com/mhsanaei/3x-ui/v3/internal/config"
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
-
-	_ "github.com/mattn/go-sqlite3"
 )
 
 const abuseRetention = 31 * 24 * time.Hour
@@ -108,11 +109,12 @@ func abuseDBPath() string {
 }
 
 func openAbuseDB() (*sql.DB, error) {
+	ctx := context.Background()
 	path := abuseDBPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -142,18 +144,18 @@ func openAbuseDB() (*sql.DB, error) {
 			PRIMARY KEY(ts,email))`,
 		`CREATE INDEX IF NOT EXISTS abuse_traffic_samples_ts ON abuse_traffic_samples(ts)`,
 	} {
-		if _, err := db.Exec(statement); err != nil {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
 			_ = db.Close()
 			return nil, err
 		}
 	}
 	var hasTarget int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('abuse_events') WHERE name='target_addr'`).Scan(&hasTarget); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('abuse_events') WHERE name='target_addr'`).Scan(&hasTarget); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	if hasTarget == 0 {
-		if _, err := db.Exec(`ALTER TABLE abuse_events ADD COLUMN target_addr TEXT NOT NULL DEFAULT ''`); err != nil {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE abuse_events ADD COLUMN target_addr TEXT NOT NULL DEFAULT ''`); err != nil {
 			_ = db.Close()
 			return nil, err
 		}
@@ -222,6 +224,7 @@ func accessEvent(line string, now time.Time) (id string, ts int64, email, source
 }
 
 func scanAbuseLines(reader io.Reader, tx *sql.Tx, now time.Time) (int64, error) {
+	ctx := context.Background()
 	buffer := bufio.NewReader(reader)
 	var consumed int64
 	for {
@@ -239,7 +242,7 @@ func scanAbuseLines(reader io.Reader, tx *sql.Tx, now time.Time) (int64, error) 
 		if len(line) <= 16384 {
 			id, ts, email, source, targetHash, targetAddr, network, port, blocked, ok := accessEvent(strings.TrimSpace(line), now)
 			if ok {
-				if _, err := tx.Exec(`INSERT OR IGNORE INTO abuse_events
+				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO abuse_events
 					(id,ts,email,source_ip,target_hash,target_addr,network,port,blocked) VALUES (?,?,?,?,?,?,?,?,?)`,
 					id, ts, email, source, targetHash, targetAddr, network, port, blocked); err != nil {
 					return consumed, err
@@ -254,12 +257,13 @@ func scanAbuseLines(reader io.Reader, tx *sql.Tx, now time.Time) (int64, error) 
 }
 
 func collectRotatedAbuseFile(db *sql.DB, path string, info os.FileInfo, now time.Time) error {
+	ctx := context.Background()
 	if info.ModTime().Before(now.Add(-abuseRetention)) {
 		return nil
 	}
 	key := fmt.Sprintf("%s:%d:%d", path, info.Size(), info.ModTime().UnixNano())
 	var exists int
-	if err := db.QueryRow(`SELECT 1 FROM abuse_seen_files WHERE file_key=?`, key).Scan(&exists); err == nil {
+	if err := db.QueryRowContext(ctx, `SELECT 1 FROM abuse_seen_files WHERE file_key=?`, key).Scan(&exists); err == nil {
 		return nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -278,21 +282,22 @@ func collectRotatedAbuseFile(db *sql.DB, path string, info os.FileInfo, now time
 		defer archive.Close()
 		reader = archive
 	}
-	tx, err := db.Begin()
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if _, err := scanAbuseLines(reader, tx, now); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO abuse_seen_files(file_key,observed_at) VALUES (?,?)`, key, now.Unix()); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO abuse_seen_files(file_key,observed_at) VALUES (?,?)`, key, now.Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 func collectCurrentAbuseFile(db *sql.DB, path string, now time.Time) error {
+	ctx := context.Background()
 	file, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -313,7 +318,7 @@ func collectCurrentAbuseFile(db *sql.DB, path string, now time.Time) error {
 	prefixHash := hashText(string(first[:n]))
 	var offset int64
 	var previousHash string
-	err = db.QueryRow(`SELECT offset,prefix_hash FROM abuse_cursor WHERE path=?`, path).Scan(&offset, &previousHash)
+	err = db.QueryRowContext(ctx, `SELECT offset,prefix_hash FROM abuse_cursor WHERE path=?`, path).Scan(&offset, &previousHash)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -323,16 +328,16 @@ func collectCurrentAbuseFile(db *sql.DB, path string, now time.Time) error {
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		return err
 	}
-	tx, err := db.Begin()
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	consumed, err := scanAbuseLines(file, tx, now)
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO abuse_cursor(path,offset,prefix_hash) VALUES (?,?,?)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO abuse_cursor(path,offset,prefix_hash) VALUES (?,?,?)
 		ON CONFLICT(path) DO UPDATE SET offset=excluded.offset,prefix_hash=excluded.prefix_hash`,
 		path, offset+consumed, prefixHash); err != nil {
 		return err
@@ -341,6 +346,7 @@ func collectCurrentAbuseFile(db *sql.DB, path string, now time.Time) error {
 }
 
 func collectAbuseStatsAt(db *sql.DB, path string, now time.Time) error {
+	ctx := context.Background()
 	paths, err := filepath.Glob(path + ".*")
 	if err != nil {
 		return err
@@ -361,15 +367,15 @@ func collectAbuseStatsAt(db *sql.DB, path string, now time.Time) error {
 	if err := collectCurrentAbuseFile(db, path, now); err != nil {
 		return err
 	}
-	_, err = db.Exec(`DELETE FROM abuse_events WHERE ts < ?`, now.Add(-abuseRetention).Unix())
+	_, err = db.ExecContext(ctx, `DELETE FROM abuse_events WHERE ts < ?`, now.Add(-abuseRetention).Unix())
 	if err != nil {
 		return err
 	}
-	_, err = db.Exec(`DELETE FROM abuse_seen_files WHERE observed_at < ?`, now.Add(-abuseRetention).Unix())
+	_, err = db.ExecContext(ctx, `DELETE FROM abuse_seen_files WHERE observed_at < ?`, now.Add(-abuseRetention).Unix())
 	if err != nil {
 		return err
 	}
-	if _, err = db.Exec(`DELETE FROM abuse_traffic_samples WHERE ts < ?`, now.Add(-abuseRetention).Unix()); err != nil {
+	if _, err = db.ExecContext(ctx, `DELETE FROM abuse_traffic_samples WHERE ts < ?`, now.Add(-abuseRetention).Unix()); err != nil {
 		return err
 	}
 	return nil
@@ -377,6 +383,7 @@ func collectAbuseStatsAt(db *sql.DB, path string, now time.Time) error {
 
 // RecordAbuseTraffic records the deltas from Xray's five-second traffic poll.
 func RecordAbuseTraffic(rows []*xray.ClientTraffic) error {
+	ctx := context.Background()
 	abuseCollectMu.Lock()
 	defer abuseCollectMu.Unlock()
 	enabled, err := (&SettingService{}).GetAbuseStatsEnable()
@@ -388,15 +395,15 @@ func RecordAbuseTraffic(rows []*xray.ClientTraffic) error {
 		return err
 	}
 	defer db.Close()
-	tx, err := db.Begin()
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	now := time.Now().Unix()
 	seconds := int64(5)
 	var previous int64
-	if err := tx.QueryRow(`SELECT ts FROM abuse_traffic_clock WHERE id=1`).Scan(&previous); err == nil {
+	if err := tx.QueryRowContext(ctx, `SELECT ts FROM abuse_traffic_clock WHERE id=1`).Scan(&previous); err == nil {
 		if elapsed := now - previous; elapsed > 0 && elapsed <= 30 {
 			seconds = elapsed
 		}
@@ -407,12 +414,12 @@ func RecordAbuseTraffic(rows []*xray.ClientTraffic) error {
 		if row == nil || row.Email == "" || row.Up+row.Down <= 0 {
 			continue
 		}
-		if _, err := tx.Exec(`INSERT INTO abuse_traffic_samples(ts,email,up,down,seconds) VALUES (?,?,?,?,?)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO abuse_traffic_samples(ts,email,up,down,seconds) VALUES (?,?,?,?,?)
 			ON CONFLICT(ts,email) DO UPDATE SET up=up+excluded.up,down=down+excluded.down`, now, row.Email, row.Up, row.Down, seconds); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.Exec(`INSERT INTO abuse_traffic_clock(id,ts) VALUES (1,?) ON CONFLICT(id) DO UPDATE SET ts=excluded.ts`, now); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO abuse_traffic_clock(id,ts) VALUES (1,?) ON CONFLICT(id) DO UPDATE SET ts=excluded.ts`, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -435,8 +442,9 @@ func InitializeAbuseStats() error {
 }
 
 func initializeAbuseStatsAt(db *sql.DB, path string) error {
+	ctx := context.Background()
 	for _, table := range []string{"abuse_cursor", "abuse_seen_files", "abuse_traffic_clock"} {
-		if _, err := db.Exec(`DELETE FROM ` + table); err != nil {
+		if _, err := db.ExecContext(ctx, `DELETE FROM `+table); err != nil {
 			return err
 		}
 	}
@@ -451,7 +459,7 @@ func initializeAbuseStatsAt(db *sql.DB, path string) error {
 		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
-		if _, err := db.Exec(`INSERT INTO abuse_cursor(path,offset,prefix_hash) VALUES (?,?,?)`, path, info.Size(), hashText(string(first[:n]))); err != nil {
+		if _, err := db.ExecContext(ctx, `INSERT INTO abuse_cursor(path,offset,prefix_hash) VALUES (?,?,?)`, path, info.Size(), hashText(string(first[:n]))); err != nil {
 			return err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -467,7 +475,7 @@ func initializeAbuseStatsAt(db *sql.DB, path string) error {
 			continue
 		}
 		key := fmt.Sprintf("%s:%d:%d", rotated, info.Size(), info.ModTime().UnixNano())
-		if _, err := db.Exec(`INSERT OR IGNORE INTO abuse_seen_files(file_key,observed_at) VALUES (?,?)`, key, time.Now().Unix()); err != nil {
+		if _, err := db.ExecContext(ctx, `INSERT OR IGNORE INTO abuse_seen_files(file_key,observed_at) VALUES (?,?)`, key, time.Now().Unix()); err != nil {
 			return err
 		}
 	}
@@ -496,6 +504,7 @@ func CollectAbuseStats() error {
 }
 
 func GetAbuseSummary(hours int) (*AbuseSummary, error) {
+	ctx := context.Background()
 	if hours != 24 && hours != 168 {
 		return nil, fmt.Errorf("unsupported window")
 	}
@@ -525,7 +534,7 @@ func GetAbuseSummary(hours int) (*AbuseSummary, error) {
 	}
 	defer db.Close()
 	since := time.Now().Add(-time.Duration(hours) * time.Hour).Unix()
-	rows, err := db.Query(`SELECT email,COUNT(*),SUM(blocked),COUNT(DISTINCT target_hash),
+	rows, err := db.QueryContext(ctx, `SELECT email,COUNT(*),SUM(blocked),COUNT(DISTINCT target_hash),
 		COUNT(DISTINCT source_ip),MAX(ts) FROM abuse_events WHERE ts>=? GROUP BY email ORDER BY COUNT(*) DESC`, since)
 	if err != nil {
 		return nil, err
@@ -540,7 +549,7 @@ func GetAbuseSummary(hours int) (*AbuseSummary, error) {
 		result.Blocked += item.Blocked
 		result.Accounts = append(result.Accounts, item)
 	}
-	if err := rows.Close(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return nil, err
 	}
 	if panelDB := database.GetDB(); panelDB != nil {
@@ -566,7 +575,7 @@ func GetAbuseSummary(hours int) (*AbuseSummary, error) {
 			}
 		}
 	}
-	usageRows, err := db.Query(`SELECT email,SUM(up),SUM(down) FROM abuse_traffic_samples
+	usageRows, err := db.QueryContext(ctx, `SELECT email,SUM(up),SUM(down) FROM abuse_traffic_samples
 		WHERE ts>=? GROUP BY email`, since)
 	if err != nil {
 		return nil, err
@@ -591,10 +600,10 @@ func GetAbuseSummary(hours int) (*AbuseSummary, error) {
 		result.Accounts[index].WindowUp = up
 		result.Accounts[index].WindowDown = down
 	}
-	if err := usageRows.Close(); err != nil {
+	if err := errors.Join(usageRows.Err(), usageRows.Close()); err != nil {
 		return nil, err
 	}
-	trendRows, err := db.Query(`SELECT (ts/3600)*3600,COUNT(*),SUM(blocked) FROM abuse_events
+	trendRows, err := db.QueryContext(ctx, `SELECT (ts/3600)*3600,COUNT(*),SUM(blocked) FROM abuse_events
 		WHERE ts>=? GROUP BY (ts/3600)*3600 ORDER BY (ts/3600)*3600`, since)
 	if err != nil {
 		return nil, err
@@ -607,10 +616,10 @@ func GetAbuseSummary(hours int) (*AbuseSummary, error) {
 		}
 		result.Trend = append(result.Trend, item)
 	}
-	if err := trendRows.Close(); err != nil {
+	if err := errors.Join(trendRows.Err(), trendRows.Close()); err != nil {
 		return nil, err
 	}
-	sourceRows, err := db.Query(`SELECT source_ip,GROUP_CONCAT(DISTINCT email),COUNT(*),MAX(ts)
+	sourceRows, err := db.QueryContext(ctx, `SELECT source_ip,GROUP_CONCAT(DISTINCT email),COUNT(*),MAX(ts)
 		FROM abuse_events WHERE ts>=? GROUP BY source_ip ORDER BY COUNT(*) DESC LIMIT 50`, since)
 	if err != nil {
 		return nil, err
@@ -625,10 +634,10 @@ func GetAbuseSummary(hours int) (*AbuseSummary, error) {
 		item.CanBan = itemErr == nil
 		result.Sources = append(result.Sources, item)
 	}
-	if err := sourceRows.Close(); err != nil {
+	if err := errors.Join(sourceRows.Err(), sourceRows.Close()); err != nil {
 		return nil, err
 	}
-	portRows, err := db.Query(`SELECT network,port,COUNT(*) FROM abuse_events WHERE ts>=?
+	portRows, err := db.QueryContext(ctx, `SELECT network,port,COUNT(*) FROM abuse_events WHERE ts>=?
 		GROUP BY network,port ORDER BY COUNT(*) DESC LIMIT 12`, since)
 	if err != nil {
 		return nil, err
@@ -641,7 +650,7 @@ func GetAbuseSummary(hours int) (*AbuseSummary, error) {
 		}
 		result.Ports = append(result.Ports, item)
 	}
-	if err := portRows.Close(); err != nil {
+	if err := errors.Join(portRows.Err(), portRows.Close()); err != nil {
 		return nil, err
 	}
 	if users, available, err := (&XrayService{}).GetOnlineUsers(); err == nil && available {
@@ -662,6 +671,7 @@ func GetAbuseSummary(hours int) (*AbuseSummary, error) {
 }
 
 func GetAbuseAccountDetails(email string, hours int) (*AbuseAccountDetails, error) {
+	ctx := context.Background()
 	if email == "" || len(email) > 256 || (hours != 24 && hours != 168) {
 		return nil, fmt.Errorf("invalid account or window")
 	}
@@ -678,7 +688,7 @@ func GetAbuseAccountDetails(email string, hours int) (*AbuseAccountDetails, erro
 		BlockedTargets: []AbuseTarget{}, Ports: []AbusePort{},
 	}
 	since := time.Now().Add(-time.Duration(hours) * time.Hour).Unix()
-	rows, err := db.Query(`SELECT target_addr,network,port,COUNT(*),SUM(blocked),MAX(ts)
+	rows, err := db.QueryContext(ctx, `SELECT target_addr,network,port,COUNT(*),SUM(blocked),MAX(ts)
 		FROM abuse_events WHERE email=? AND ts>=? AND target_addr<>''
 		GROUP BY target_addr,network,port ORDER BY COUNT(*) DESC LIMIT 100`, email, since)
 	if err != nil {
@@ -692,7 +702,7 @@ func GetAbuseAccountDetails(email string, hours int) (*AbuseAccountDetails, erro
 		}
 		result.Targets = append(result.Targets, item)
 	}
-	if err := rows.Close(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return nil, err
 	}
 	result.AllowedTargets, err = queryAbuseTargetsByStatus(db, email, since, 0)
@@ -703,7 +713,7 @@ func GetAbuseAccountDetails(email string, hours int) (*AbuseAccountDetails, erro
 	if err != nil {
 		return nil, err
 	}
-	rows, err = db.Query(`SELECT network,port,COUNT(*) FROM abuse_events
+	rows, err = db.QueryContext(ctx, `SELECT network,port,COUNT(*) FROM abuse_events
 		WHERE email=? AND ts>=? GROUP BY network,port ORDER BY COUNT(*) DESC LIMIT 30`, email, since)
 	if err != nil {
 		return nil, err
@@ -716,11 +726,12 @@ func GetAbuseAccountDetails(email string, hours int) (*AbuseAccountDetails, erro
 		}
 		result.Ports = append(result.Ports, item)
 	}
-	return result, rows.Close()
+	return result, errors.Join(rows.Err(), rows.Close())
 }
 
 func queryAbuseTargetsByStatus(db *sql.DB, email string, since int64, blocked int) ([]AbuseTarget, error) {
-	rows, err := db.Query(`SELECT target_addr,network,port,COUNT(*),MAX(ts)
+	ctx := context.Background()
+	rows, err := db.QueryContext(ctx, `SELECT target_addr,network,port,COUNT(*),MAX(ts)
 		FROM abuse_events WHERE email=? AND ts>=? AND target_addr<>'' AND blocked=?
 		GROUP BY target_addr,network,port ORDER BY COUNT(*) DESC,MAX(ts) DESC LIMIT 100`,
 		email, since, blocked)
@@ -739,11 +750,7 @@ func queryAbuseTargetsByStatus(db *sql.DB, email string, since int64, blocked in
 		}
 		result = append(result, item)
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	return result, rows.Close()
+	return result, errors.Join(rows.Err(), rows.Close())
 }
 
 func abuseBandwidthWindow(period string) (time.Duration, int64, error) {
@@ -781,6 +788,7 @@ func GetAbuseBandwidth(emails []string, period string) ([]AbuseBandwidthPoint, e
 }
 
 func queryAbuseBandwidth(db *sql.DB, emails []string, period string, now time.Time) ([]AbuseBandwidthPoint, error) {
+	ctx := context.Background()
 	window, bucket, err := abuseBandwidthWindow(period)
 	if err != nil {
 		return nil, err
@@ -800,7 +808,7 @@ func queryAbuseBandwidth(db *sql.DB, emails []string, period string, now time.Ti
 	for email := range unique {
 		args = append(args, email)
 	}
-	rows, err := db.Query(`SELECT (ts/?)*? AS bucket,email,SUM(up),SUM(down),SUM(seconds)
+	rows, err := db.QueryContext(ctx, `SELECT (ts/?)*? AS bucket,email,SUM(up),SUM(down),SUM(seconds)
 		FROM abuse_traffic_samples WHERE ts>=? AND email IN (`+placeholders+`)
 		GROUP BY bucket,email ORDER BY bucket,email`, args...)
 	if err != nil {

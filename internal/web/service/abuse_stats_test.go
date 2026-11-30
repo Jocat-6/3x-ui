@@ -29,7 +29,7 @@ func TestInitializeAbuseStatsKeepsHistoryAndSkipsDisabledLogLines(t *testing.T) 
 	}
 	path := filepath.Join(dir, "access.log")
 	prefix := strings.Repeat("x", 128) + "\n"
-	if err := os.WriteFile(path, []byte(prefix), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(prefix), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := initializeAbuseStatsAt(db, path); err != nil {
@@ -37,14 +37,14 @@ func TestInitializeAbuseStatsKeepsHistoryAndSkipsDisabledLogLines(t *testing.T) 
 	}
 	stamp := now.Local().Format("2006/01/02 15:04:05.000000")
 	disabledLine := stamp + " from tcp:203.0.113.11:50001 accepted tcp:disabled.example:443 [in -> direct] email: alice\n"
-	if err := os.WriteFile(path, []byte(prefix+disabledLine), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(prefix+disabledLine), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := initializeAbuseStatsAt(db, path); err != nil {
 		t.Fatal(err)
 	}
 	enabledLine := stamp + " from tcp:203.0.113.12:50002 accepted tcp:enabled.example:443 [in -> direct] email: alice\n"
-	if err := os.WriteFile(path, []byte(prefix+disabledLine+enabledLine), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(prefix+disabledLine+enabledLine), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := collectCurrentAbuseFile(db, path, now); err != nil {
