@@ -1,0 +1,43 @@
+name: Sync official stable branch
+
+on:
+  schedule:
+    - cron: '17 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-official-stable
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'Jocat-6/3x-ui'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Fast-forward upstream to the latest official stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/MHSanaei/3x-ui/releases/latest --jq .tag_name)
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected upstream stable release tag: $tag"
+            exit 1
+          fi
+
+          git fetch --no-tags origin refs/heads/upstream:refs/remotes/origin/upstream
+          git fetch --no-tags https://github.com/MHSanaei/3x-ui.git \
+            "refs/tags/$tag:refs/remotes/official/stable"
+          stable=$(git rev-parse 'refs/remotes/official/stable^{commit}')
+          if ! git merge-base --is-ancestor origin/upstream "$stable"; then
+            echo "::error::upstream cannot be fast-forwarded to $tag"
+            exit 1
+          fi
+          git push origin "$stable:refs/heads/upstream"
+          printf 'upstream is on %s (%s)\n' "$tag" "$stable"
